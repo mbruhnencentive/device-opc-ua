@@ -21,7 +21,7 @@ This repository is a Go-based EdgeX Foundry Device Service which uses OPC-UA pro
 2. Execute read command
 3. Execute write command
 4. Execute method (using Read command of device SDK)
-5. Username/password authentication per device, or anonymous when no secret is set
+5. Username/password or X.509 certificate user identity per device, or anonymous when neither secret is set
 6. Browse the direct children of one node (`GET /api/v3/opcua/device/{deviceName}/browse`)
 
 ## Username and password
@@ -29,10 +29,11 @@ This repository is a Go-based EdgeX Foundry Device Service which uses OPC-UA pro
 Each device may set optional `opcua` protocol properties `Policy`, `Mode`, and `SecretName`.
 
 - Missing `Policy` or `Mode` uses `OPCUAServer.Policy` and `OPCUAServer.Mode`.
-- Missing `SecretName` keeps an anonymous session.
+- Missing both `SecretName` and `UserCertSecret` keeps an anonymous session.
 - `SecretName` is passed to `SecretProvider.GetSecret`. The secret keys are `username` and `password`. Do not put the password in the device definition.
+- Do not set `SecretName` together with `UserCertSecret` or `IssuedTokenSecret`.
 
-Devices that share the same endpoint, policy, mode, and secret name share one OPC UA session. Read, write, and subscribe use that session. The subscription listener cancels its subscription and does not close the client. A transport error on that subscription drops the session, and the listener dials again. The session is closed when the last device releases it, when the service stops, or after a transport error. A bad status on one node does not close the session. Removing one device does not close a session that another device still holds.
+Devices that share the same endpoint, policy, mode, and user identity secret share one OPC UA session. Read, write, and subscribe use that session. The subscription listener cancels its subscription and does not close the client. A transport error on that subscription drops the session, and the listener dials again. The session is closed when the last device releases it, when the service stops, or after a transport error. A bad status on one node does not close the session. Removing one device does not close a session that another device still holds.
 
 `Policy` or `Mode` other than `None` requires `OPCUAServer.CertFile` and `OPCUAServer.KeyFile`. A server may reject a username token on security policy `None`.
 
@@ -62,6 +63,37 @@ POST /api/v3/secret
 }
 ```
 
+## Certificate user identity
+
+Each device may set the optional `opcua` protocol property `UserCertSecret` instead of `SecretName`.
+
+- `UserCertSecret` is passed to `SecretProvider.GetSecret`. The secret keys are `certificate` and `privateKey`. Do not put the private key in the device definition.
+- `certificate` is a PEM-encoded X.509 certificate. `privateKey` is a PEM-encoded RSA private key in PKCS#1 form (`BEGIN RSA PRIVATE KEY`).
+- `OPCUAServer.CertFile` and `OPCUAServer.KeyFile` stay the application certificate of the secure channel. They are not sent as this user identity.
+- The endpoint selected for `Policy` and `Mode` must include a user token of type Certificate. If it does not, the service refuses the connection.
+- `UserCertSecret`, `SecretName`, and `IssuedTokenSecret` are mutually exclusive.
+- Devices that share the same endpoint, policy, mode, and `UserCertSecret` share one OPC UA session. That session is not shared with a device that uses `SecretName` on the same endpoint.
+
+```yaml
+protocols:
+  opcua:
+    Endpoint: "opc.tcp://192.0.2.20:4840"
+    Policy: "Basic256Sha256"
+    Mode: "SignAndEncrypt"
+    UserCertSecret: "opcua/plc-1-user"
+```
+
+```json
+{
+  "apiVersion": "v3",
+  "secretName": "opcua/plc-1-user",
+  "secretData": [
+    {"key": "certificate", "value": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"},
+    {"key": "privateKey", "value": "-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n"}
+  ]
+}
+```
+
 ## Browse one level
 
 ```text
@@ -74,7 +106,7 @@ GET /api/v3/opcua/device/{deviceName}/browse?nodeId=&maxNodes=200
 
 Variable nodes include `dataType`, `dataTypeId`, `valueRank`, and `accessLevel`. `edgexValueType` is set only for a scalar built-in type with a direct EdgeX match (`Float` to `Float32`, `Double` to `Float64`, integers, `Boolean` to `Bool`, `String` to `String`, `ByteString` to `Binary`). Structures, enumerations, and arrays (`valueRank` >= 0) omit it.
 
-The route is registered as `Unauthenticated`. Device command GET and PUT on the same port still require the EdgeX JWT. Browse uses the same session as read and write, including `SecretName`. A transport error drops that session. A `continuationToken` from the dropped session returns `409`, and the same `nodeId` is requested again without the token.
+The route is registered as `Unauthenticated`. Device command GET and PUT on the same port still require the EdgeX JWT. Browse uses the same session as read and write, including `SecretName` and `UserCertSecret`. A transport error drops that session. A `continuationToken` from the dropped session returns `409`, and the same `nodeId` is requested again without the token.
 
 ```bash
 curl -fsS "http://localhost:59997/api/v3/opcua/device/SimulationServer/browse"
