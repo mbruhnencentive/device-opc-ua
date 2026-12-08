@@ -15,3 +15,8 @@ deviceList:
         # SecretName is a secret-store path. The secret keys are username
         # and password. Omit SecretName for anonymous access.
         # SecretName: opcua/simulation
+        # UserCertSecret is a secret-store path for a certificate user
+        # identity. The secret keys are certificate (PEM) and privateKey
+        # (PEM RSA PKCS#1). This is not CertFile or KeyFile, and it cannot
+        # be set together with SecretName.
+        # UserCertSecret: opcua/simulation-user

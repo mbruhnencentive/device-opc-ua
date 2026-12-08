@@ -18,6 +18,16 @@
   The caller requests the next level itself. The route does not require a JWT.
   Read and write on the same port still do. A transport error drops the shared
   session, and a continuation token from that session returns `409`.
+- X.509 certificate user identity for an OPC UA server. Optional protocol
+  property `UserCertSecret` loads PEM `certificate` and a PEM RSA PKCS#1
+  `privateKey` from the service secret store. This user certificate is
+  separate from `OPCUAServer.CertFile` and `KeyFile`, and from `SecretName`.
+  The selected endpoint must offer a Certificate user token, or the
+  connection is refused. A non-string `UserCertSecret` is rejected, and an
+  empty value is unset. `UserCertSecret`, `SecretName`, and
+  `IssuedTokenSecret` are mutually exclusive. The session key includes
+  the user-certificate secret, so that session is not shared with a
+  username session on the same endpoint.
 - Username and password authentication for an OPC UA server ([#46](https://github.com/edgexfoundry/device-opc-ua/issues/46)).
   Optional protocol properties `Policy`, `Mode`, and `SecretName`. `SecretName`
   loads `username` and `password` from the service secret store. A device

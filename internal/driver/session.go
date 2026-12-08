@@ -11,6 +11,9 @@ package driver
 
 import (
 	"context"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"time"
@@ -18,6 +21,14 @@ import (
 	"github.com/edgexfoundry/go-mod-core-contracts/v4/models"
 	"github.com/gopcua/opcua"
 	"github.com/gopcua/opcua/ua"
+)
+
+// auth option constructors are seams so tests can see the user-certificate
+// material passed to gopcua. Production leaves them as the library functions.
+var (
+	authCertificateOption      = opcua.AuthCertificate
+	authPrivateKeyOption       = opcua.AuthPrivateKey
+	securityFromEndpointOption = opcua.SecurityFromEndpoint
 )
 
 const sessionCloseTimeout = 5 * time.Second
@@ -34,14 +45,15 @@ type uaSession interface {
 
 // sessionInfo is the identity of one shared OPC UA session.
 type sessionInfo struct {
-	Endpoint   string
-	Policy     string
-	Mode       string
-	SecretName string
+	Endpoint       string
+	Policy         string
+	Mode           string
+	SecretName     string
+	UserCertSecret string
 }
 
 func (s sessionInfo) Key() string {
-	return s.Endpoint + "\x00" + s.Policy + "\x00" + s.Mode + "\x00" + s.SecretName
+	return s.Endpoint + "\x00" + s.Policy + "\x00" + s.Mode + "\x00" + s.SecretName + "\x00" + s.UserCertSecret
 }
 
 // clientSlot is one OPC UA session and the EdgeX devices that use it.
@@ -147,6 +159,19 @@ func (d *Driver) sessionInfo(protocols map[string]models.ProtocolProperties) (se
 	if propErr != nil {
 		return sessionInfo{}, propErr
 	}
+	userCert, _, propErr := protocolString(protocols, UserCertSecret)
+	if propErr != nil {
+		return sessionInfo{}, propErr
+	}
+	// IssuedTokenSecret is recognized only so it cannot be combined with
+	// another user identity. Reading the token is a separate change.
+	issued, _, propErr := protocolString(protocols, IssuedTokenSecret)
+	if propErr != nil {
+		return sessionInfo{}, propErr
+	}
+	if err := exclusiveUserIdentity(secret, userCert, issued); err != nil {
+		return sessionInfo{}, err
+	}
 	if _, ok := policies[policy]; !ok {
 		return sessionInfo{}, fmt.Errorf("invalid OPC UA security policy %q", policy)
 	}
@@ -156,7 +181,26 @@ func (d *Driver) sessionInfo(protocols map[string]models.ProtocolProperties) (se
 	if (policy != "None" || mode != "None") && (cfg.CertFile == "" || cfg.KeyFile == "") {
 		return sessionInfo{}, fmt.Errorf("CertFile and KeyFile are required when Policy or Mode is not None")
 	}
-	return sessionInfo{Endpoint: endpoint, Policy: policy, Mode: mode, SecretName: secret}, nil
+	return sessionInfo{
+		Endpoint:       endpoint,
+		Policy:         policy,
+		Mode:           mode,
+		SecretName:     secret,
+		UserCertSecret: userCert,
+	}, nil
+}
+
+func exclusiveUserIdentity(secret, userCert, issued string) error {
+	n := 0
+	for _, name := range []string{secret, userCert, issued} {
+		if name != "" {
+			n++
+		}
+	}
+	if n > 1 {
+		return fmt.Errorf("UserCertSecret, SecretName, and IssuedTokenSecret are mutually exclusive")
+	}
+	return nil
 }
 
 func (d *Driver) subscriptionDevice(name string) bool {
@@ -439,7 +483,93 @@ func (d *Driver) credentials(secretName string) (string, string, error) {
 	return user, pass, nil
 }
 
+func (d *Driver) userCertificate(secretName string) ([]byte, *rsa.PrivateKey, error) {
+	provider := d.secrets
+	if provider == nil {
+		if d.sdkService == nil {
+			return nil, nil, fmt.Errorf("secret provider is not available")
+		}
+		provider = d.sdkService.SecretProvider()
+	}
+	data, err := provider.GetSecret(secretName, certificateKey, privateKeyKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get OPC UA user certificate for secret %s: %w", secretName, err)
+	}
+	certPEM := data[certificateKey]
+	keyPEM := data[privateKeyKey]
+	if certPEM == "" || keyPEM == "" {
+		return nil, nil, fmt.Errorf("secret %s must contain certificate and privateKey", secretName)
+	}
+	cert, key, err := parseUserCertificate(certPEM, keyPEM)
+	if err != nil {
+		return nil, nil, fmt.Errorf("secret %s: %w", secretName, err)
+	}
+	return cert, key, nil
+}
+
+// parseUserCertificate decodes the user identity. AuthCertificate takes the
+// DER certificate. AuthPrivateKey takes an RSA PKCS#1 key, so a PKCS#8 PEM
+// is rejected. CertFile and KeyFile are not inputs here.
+func parseUserCertificate(certPEM, keyPEM string) ([]byte, *rsa.PrivateKey, error) {
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, nil, fmt.Errorf("certificate must be a PEM CERTIFICATE")
+	}
+	parsed, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("certificate is not a valid X.509 certificate: %w", err)
+	}
+	pub, ok := parsed.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		return nil, nil, fmt.Errorf("certificate public key must be RSA")
+	}
+
+	keyBlock, _ := pem.Decode([]byte(keyPEM))
+	if keyBlock == nil || keyBlock.Type != "RSA PRIVATE KEY" {
+		return nil, nil, fmt.Errorf("privateKey must be a PEM RSA PKCS#1 key")
+	}
+	key, err := x509.ParsePKCS1PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("privateKey is not RSA PKCS#1: %w", err)
+	}
+	if !pub.Equal(&key.PublicKey) {
+		return nil, nil, fmt.Errorf("privateKey does not match certificate")
+	}
+	return block.Bytes, key, nil
+}
+
+func endpointOffersUserToken(ep *ua.EndpointDescription, tokenType ua.UserTokenType) bool {
+	if ep == nil {
+		return false
+	}
+	for _, policy := range ep.UserIdentityTokens {
+		if policy != nil && policy.TokenType == tokenType {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Driver) authOptions(ep *ua.EndpointDescription, info sessionInfo) ([]opcua.Option, error) {
+	if info.SecretName != "" && info.UserCertSecret != "" {
+		return nil, fmt.Errorf("UserCertSecret, SecretName, and IssuedTokenSecret are mutually exclusive")
+	}
+	if info.UserCertSecret != "" {
+		// SecurityFromEndpoint does not fail when the token type is missing.
+		// It falls back to anonymous, so the endpoint is checked first.
+		if !endpointOffersUserToken(ep, ua.UserTokenTypeCertificate) {
+			return nil, fmt.Errorf("OPC UA endpoint %q does not offer a Certificate user token", info.Endpoint)
+		}
+		cert, key, err := d.userCertificate(info.UserCertSecret)
+		if err != nil {
+			return nil, err
+		}
+		return []opcua.Option{
+			authCertificateOption(cert),
+			authPrivateKeyOption(key),
+			securityFromEndpointOption(ep, ua.UserTokenTypeCertificate),
+		}, nil
+	}
 	if info.SecretName == "" {
 		return []opcua.Option{
 			opcua.AuthAnonymous(),
@@ -475,6 +605,8 @@ func (d *Driver) dialOPCUA(ctx context.Context, info sessionInfo) (uaSession, er
 		opcua.SecurityModeString(info.Mode),
 	}
 	cfg := d.serverConfig()
+	// CertFile and KeyFile are the application certificate for the secure
+	// channel. The user certificate is UserCertSecret, applied in authOptions.
 	if info.Policy != "None" || info.Mode != "None" {
 		opts = append(opts, opcua.CertificateFile(cfg.CertFile), opcua.PrivateKeyFile(cfg.KeyFile))
 	}

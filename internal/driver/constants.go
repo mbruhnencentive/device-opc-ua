@@ -36,11 +36,21 @@ const (
 	// Mode overrides OPCUAServer.Mode for this device when set.
 	Mode = "Mode"
 	// SecretName is the secret-store path whose keys are username and password.
-	// Empty means an anonymous session.
+	// Empty means this device does not use a username identity.
 	SecretName = "SecretName"
+	// UserCertSecret is the secret-store path whose keys are certificate and privateKey.
+	// certificate is PEM. privateKey is PEM RSA PKCS#1. Empty means this device
+	// does not use a certificate user identity. It is not CertFile or KeyFile.
+	UserCertSecret = "UserCertSecret"
+	// IssuedTokenSecret is the protocol property for an issued user token.
+	// It is mutually exclusive with SecretName and UserCertSecret. The token
+	// itself is not read here.
+	IssuedTokenSecret = "IssuedTokenSecret"
 )
 
 const (
-	usernameKey = "username"
-	passwordKey = "password"
+	usernameKey    = "username"
+	passwordKey    = "password"
+	certificateKey = "certificate"
+	privateKeyKey  = "privateKey"
 )
